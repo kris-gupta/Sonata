@@ -7,6 +7,7 @@ use crate::audio::reader::StreamingReader;
 
 use color_eyre::owo_colors::colors::css::OrangeRed;
 use core::error;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ratatui::crossterm::event::read;
 use reqwest::blocking::Client;
 use std::io::SeekFrom;
@@ -15,9 +16,12 @@ use std::sync::atomic::Ordering;
 use std::sync::RwLock;
 
 use std::env::{self, current_dir};
+use std::fs;
+use std::io::Write;
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::{any, thread};
+
 use symphonia::core::{
     audio::{SampleBuffer, Signal, SignalSpec},
     codecs::{DecoderOptions, CODEC_TYPE_NULL},
@@ -27,280 +31,218 @@ use symphonia::core::{
     probe::Hint,
 };
 
-fn audio_play() {}
+fn audio_play(samples: Vec<f32>) {
+    info!(
+        "[Audio Playback Thread]: Total Samples Decoded: {}",
+        samples.len()
+    );
 
-fn audio_decoding(
-    streamer: Arc<(Mutex<StreamingReader>, Condvar)>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    debug!("[Audio Decode Thread]: Locking Decoder Mutex!");
-    let (lock, cvar) = &*streamer;
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or("\x1b[91mNo Output Device Found")
+        .unwrap();
 
-    let mut stream = lock.lock().unwrap();
-    debug!("[Audio Decode Thread]: Lock Aquired!");
+    info!(
+        "[Audio PlayBack Thread]: Output Device: {}",
+        device.name().unwrap()
+    );
 
-    while !stream.download_ready {
-        debug!("[Audio Decode Thread]: Waiting For Download Thread!");
-        stream = cvar.wait(stream).unwrap();
-    }
+    let sample_rate: u32 = 44100;
 
-    let mut audio_data: Vec<u8> = Vec::new();
+    let channels: usize = 2;
 
-    let source = if stream.decode_index {
-        &mut stream.audio_buffer_a
-    } else {
-        &mut stream.audio_buffer_b
+    let cpal_config = cpal::StreamConfig {
+        channels: channels as u16,
+        sample_rate: cpal::SampleRate(sample_rate),
+        buffer_size: cpal::BufferSize::Default,
     };
 
-    debug!("[Audio Decode Thread]: Swapping Buffers!");
-    std::mem::swap(source, &mut audio_data);
-    debug!(
-        "[Audio Decode Thread]: Audio Data From StreamingReader: {:?}",
-        source
-    );
+    let samples = Arc::new(Mutex::new(samples));
+    let mut position = Arc::new(Mutex::new(0_usize));
+    let total_samples = samples.lock().unwrap().len();
 
-    stream.decode_ready = true;
+    let position_clone = position.clone();
 
-    cvar.notify_all();
-    drop(stream);
-    debug!("[Audio Decode Thread]: Dropping Lock!");
+    let stream = device
+        .build_output_stream(
+            &cpal_config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                let mut samples = samples.lock().unwrap();
+                let mut pos = position_clone.lock().unwrap();
 
-    let mut reader: SimpleReader = SimpleReader::new();
-    reader.audio_buffer.extend_from_slice(&audio_data);
-    debug!(
-        "[Audio Decode Thread]: Audio Data From SimpleReader: {:?}",
-        reader.audio_buffer
-    );
-    // let mut hint = Hint::new();
-    // hint.with_extension("m4a");
-    //
-    // // Use the default options for metadata and format readers.
-    // let format_opts = FormatOptions::default();
-    // let metadata_opts = Default::default();
-    //
-    // let decoder_opts = DecoderOptions::default();
-    //
-    // loop {
-    //     let (lock, cvar) = &*streamer;
-    //
-    //     let mut stream = lock.lock().unwrap();
-    //
-    //     while !stream.download_ready {
-    //         stream = cvar.wait(stream).unwrap();
-    //     }
-    //
-    //     let mut audio_data: Vec<u8> = Vec::new();
-    //
-    //     let source = if stream.decode_index {
-    //         &mut stream.audio_buffer_a
-    //     } else {
-    //         &mut stream.audio_buffer_b
-    //     };
-    //
-    //     std::mem::swap(source, &mut audio_data);
-    //
-    //     stream.download_ready = false;
-    //
-    //     drop(stream);
-    //
-    //     let mut reader: SimpleReader = SimpleReader::new();
-    //     reader.audio_buffer.extend_from_slice(&audio_data);
-    //
-    //     let mss = MediaSourceStream::new(Box::new(reader), Default::default());
-    //     // Probe the media source.
-    //     let probe =
-    //         symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
-    //
-    //     // Get the instantiated format reader.
-    //     let mut format = probe.format;
-    //
-    //     // Find the first audio track with a known (decodeable) codec.
-    //     let track = format
-    //         .tracks()
-    //         .iter()
-    //         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-    //         .ok_or("\x1b[91mNo Audio Tracks Found")?;
-    //
-    //     let track_id = track.id;
-    //     let codec_params = track.codec_params.clone();
-    //
-    //     info!("Codec: {:?}", codec_params.codec);
-    //     info!("Sample Rate: {:?}", codec_params.sample_rate);
-    //     info!("Channels: {:?}", codec_params.channels);
-    //
-    //     let mut decoder = symphonia::default::get_codecs().make(&codec_params, &decoder_opts)?;
-    //
-    //     let mut sample_count = 0;
-    //     let mut sample_buffer = None;
-    //     let mut all_samples: Vec<f32> = Vec::new();
-    //
-    //     // The decode loop.
-    //     loop {
-    //         // Get the next packet from the media format.
-    //         let packet = match format.next_packet() {
-    //             Ok(packet) => packet,
-    //             Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-    //                 println!("\n\x1b[92mDecoding complete!\x1b[0m");
-    //                 break;
-    //             }
-    //             Err(err) => {
-    //                 panic!("{}", err);
-    //             }
-    //         };
-    //
-    //         // Consume any new metadata that has been read since the last packet.
-    //         while !format.metadata().is_latest() {
-    //             // Pop the old head of the metadata queue.
-    //             format.metadata().pop();
-    //             // Consume the new metadata at the head of the metadata queue.
-    //         }
-    //
-    //         //Check if packet track id is in the track
-    //         if packet.track_id() != track_id {
-    //             continue;
-    //         }
-    //
-    //         match decoder.decode(&packet) {
-    //             Ok(_decoded) => {
-    //                 if sample_buffer.is_none() {
-    //                     let spec = *_decoded.spec();
-    //                     let duration = _decoded.capacity() as u64;
-    //
-    //                     sample_buffer = Some(SampleBuffer::<f32>::new(duration, spec));
-    //                 }
-    //
-    //                 if let Some(buf) = &mut sample_buffer {
-    //                     buf.copy_interleaved_ref(_decoded);
-    //
-    //                     all_samples.extend_from_slice(buf.samples());
-    //                     sample_count += buf.samples().len();
-    //                     println!("\x1b[93m\rDecoded {} samples", sample_count);
-    //                     std::io::Write::flush(&mut std::io::stdout()).ok();
-    //                 }
-    //             }
-    //             Err(Error::IoError(_)) => {
-    //                 // The packet failed to decode due to an IO error, skip the packet.
-    //                 continue;
-    //             }
-    //             Err(Error::DecodeError(_)) => {
-    //                 // The packet failed to decode due to invalid data, skip the packet.
-    //                 continue;
-    //             }
-    //             Err(err) => {
-    //                 // An unrecoverable error occured, halt decoding.
-    //                 panic!("{}", err);
-    //             }
-    //         }
-    //     }
-    // }
-    return Ok(());
+                for sample in data.iter_mut() {
+                    *sample = if *pos < samples.len() {
+                        let s = samples[*pos];
+                        *pos += 1;
+                        s
+                    } else {
+                        0.0
+                    }
+                }
+            },
+            |err| eprintln!("Stream Error: {}", err),
+            None,
+        )
+        .unwrap();
+
+    info!("[Audio PlayBack Thread]: Starting Playback");
+    stream.play().unwrap();
+
+    while *position.lock().unwrap() < total_samples {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    info!("[Audio PlayBack Thread]: PlayBack Complete!");
 }
 
-// fn audio_decoding(streamer: Arc<StreamingReader>) -> Result<(), Box<dyn std::error::Error>> {
-//     // Create the media source stream.
-//     let mut reader: SimpleReader = SimpleReader::new();
-//     reader.audio_buffer.extend_from_slice(&streamer.snapshot());
-//     let mss = MediaSourceStream::new(Box::new(reader), Default::default());
-//
-//     // Create a probe hint using the file's extension. [Optional]
-//     let mut hint = Hint::new();
-//     hint.with_extension("m4a");
-//
-//     // Use the default options for metadata and format readers.
-//     let format_opts = FormatOptions::default();
-//     let metadata_opts = Default::default();
-//
-//     // Probe the media source.
-//     let probe = symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
-//
-//     // Get the instantiated format reader.
-//     let mut format = probe.format;
-//
-//     // Find the first audio track with a known (decodeable) codec.
-//     let track = format
-//         .tracks()
-//         .iter()
-//         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-//         .ok_or("\x1b[91mNo Audio Tracks Found")?;
-//
-//     let track_id = track.id;
-//     let codec_params = track.codec_params.clone();
-//
-//     info!("Codec: {:?}", codec_params.codec);
-//     info!("Sample Rate: {:?}", codec_params.sample_rate);
-//     info!("Channels: {:?}", codec_params.channels);
-//
-//     let decoder_opts = DecoderOptions::default();
-//     let mut decoder = symphonia::default::get_codecs().make(&codec_params, &decoder_opts)?;
-//
-//     let mut sample_count = 0;
-//     let mut sample_buffer = None;
-//     let mut all_samples: Vec<f32> = Vec::new();
-//
-//     // The decode loop.
-//     loop {
-//         // Get the next packet from the media format.
-//         let packet = match format.next_packet() {
-//             Ok(packet) => packet,
-//             Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-//                 println!("\n\x1b[92mDecoding complete!\x1b[0m");
-//                 break;
-//             }
-//             Err(err) => {
-//                 panic!("{}", err);
-//             }
-//         };
-//
-//         // Consume any new metadata that has been read since the last packet.
-//         while !format.metadata().is_latest() {
-//             // Pop the old head of the metadata queue.
-//             format.metadata().pop();
-//             // Consume the new metadata at the head of the metadata queue.
-//         }
-//
-//         //Check if packet track id is in the track
-//         if packet.track_id() != track_id {
-//             continue;
-//         }
-//
-//         match decoder.decode(&packet) {
-//             Ok(_decoded) => {
-//                 if sample_buffer.is_none() {
-//                     let spec = *_decoded.spec();
-//                     let duration = _decoded.capacity() as u64;
-//
-//                     sample_buffer = Some(SampleBuffer::<f32>::new(duration, spec));
-//                 }
-//
-//                 if let Some(buf) = &mut sample_buffer {
-//                     buf.copy_interleaved_ref(_decoded);
-//
-//                     all_samples.extend_from_slice(buf.samples());
-//                     sample_count += buf.samples().len();
-//                     println!("\x1b[93m\rDecoded {} samples", sample_count);
-//                     std::io::Write::flush(&mut std::io::stdout()).ok();
-//                 }
-//             }
-//             Err(Error::IoError(_)) => {
-//                 // The packet failed to decode due to an IO error, skip the packet.
-//                 continue;
-//             }
-//             Err(Error::DecodeError(_)) => {
-//                 // The packet failed to decode due to invalid data, skip the packet.
-//                 continue;
-//             }
-//             Err(err) => {
-//                 // An unrecoverable error occured, halt decoding.
-//                 panic!("{}", err);
-//             }
-//         }
-//     }
-//     println!(
-//         "\n\x1b[92mTotal samples decoded: {}\x1b[0m",
-//         all_samples.len()
-//     );
-//     return Ok(());
-// }
-//
+fn audio_decode(
+    streamer: Arc<(Mutex<StreamingReader>, Condvar)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Use the default options for metadata and format readers.
+
+    loop {
+        debug!("[Audio Decode Thread]: Locking Decoder Mutex!");
+        let (lock, cvar) = &*streamer;
+
+        let mut stream = lock.lock().unwrap();
+        debug!("[Audio Decode Thread]: Lock Aquired!");
+
+        while !stream.download_ready {
+            debug!("[Audio Decode Thread]: Waiting For Download Thread!");
+            stream = cvar.wait(stream).unwrap();
+        }
+
+        let mut audio_data: Vec<u8> = Vec::new();
+
+        let source = if stream.decode_index {
+            &mut stream.audio_buffer_b
+        } else {
+            &mut stream.audio_buffer_a
+        };
+
+        debug!("[Audio Decode Thread]: Swapping Buffers!");
+        std::mem::swap(source, &mut audio_data);
+
+        stream.decode_ready = true;
+
+        cvar.notify_all();
+        drop(stream);
+        debug!("[Audio Decode Thread]: Dropping Lock!");
+
+        let mut reader: SimpleReader = SimpleReader::new();
+        reader.audio_buffer.extend_from_slice(&audio_data);
+
+        let mss = MediaSourceStream::new(Box::new(reader), Default::default());
+
+        let format_opts = FormatOptions::default();
+        let metadata_opts = Default::default();
+
+        let decoder_opts = DecoderOptions::default();
+
+        let mut hint = Hint::new();
+        hint.with_extension("m4a");
+        // Probe the media source.
+        let probe =
+            symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
+
+        // Get the instantiated format reader.
+        let mut format = probe.format;
+
+        // Find the first audio track with a known (decodeable) codec.
+        let track = format
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .ok_or("\x1b[91mNo Audio Tracks Found")?;
+
+        let track_id = track.id;
+        let codec_params = track.codec_params.clone();
+
+        info!("[Audio Decode Thread]: Codec: {:?}", codec_params.codec);
+        info!(
+            "[Audio Decode Thread]: Sample Rate: {:?}",
+            codec_params.sample_rate
+        );
+        info!(
+            "[Audio Decode Thread]: Channels: {:?}",
+            codec_params.channels
+        );
+
+        let mut decoder = symphonia::default::get_codecs().make(&codec_params, &decoder_opts)?;
+
+        let mut sample_count = 0;
+        let mut sample_buffer = None;
+        let mut all_samples: Vec<f32> = Vec::new();
+
+        debug!("[Audio Decode Thread]: Reached Decode Loop");
+        // The decode loop.
+        loop {
+            // Get the next packet from the media format.
+            let packet = match format.next_packet() {
+                Ok(packet) => packet,
+                Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    info!("[Audio Decode Thread]: Decoding Complete!");
+                    break;
+                }
+                Err(err) => {
+                    panic!("{}", err);
+                }
+            };
+
+            // Consume any new metadata that has been read since the last packet.
+            while !format.metadata().is_latest() {
+                // Pop the old head of the metadata queue.
+                format.metadata().pop();
+                // Consume the new metadata at the head of the metadata queue.
+            }
+
+            //Check if packet track id is in the track
+            if packet.track_id() != track_id {
+                continue;
+            }
+
+            match decoder.decode(&packet) {
+                Ok(_decoded) => {
+                    if sample_buffer.is_none() {
+                        let spec = *_decoded.spec();
+                        let duration = _decoded.capacity() as u64;
+
+                        sample_buffer = Some(SampleBuffer::<f32>::new(duration, spec));
+                    }
+
+                    if let Some(buf) = &mut sample_buffer {
+                        buf.copy_interleaved_ref(_decoded);
+
+                        all_samples.extend_from_slice(buf.samples());
+                        sample_count += buf.samples().len();
+                        std::io::Write::flush(&mut std::io::stdout()).ok();
+                    }
+                }
+                Err(Error::IoError(_)) => {
+                    // The packet failed to decode due to an IO error, skip the packet.
+                    continue;
+                }
+                Err(Error::DecodeError(_)) => {
+                    // The packet failed to decode due to invalid data, skip the packet.
+                    continue;
+                }
+                Err(err) => {
+                    // An unrecoverable error occured, halt decoding.
+                    panic!("{}", err);
+                }
+            }
+            info!("[Audio Decode Thread]: {} Samples Decoded", sample_count);
+        }
+        debug!(
+            "[Audio Decode Thread]: Samples: {:?}",
+            &all_samples[1500000..1500500]
+        );
+        audio_play(all_samples);
+    }
+}
+
 fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>) {
     let client = Client::new();
     let response = match client.get(&url).send() {
@@ -332,7 +274,7 @@ fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>
 
     let mut audio_buffer: Vec<u8> = Vec::new();
 
-    let iterator = audio::reader::StreamingIterator::new(content_len, 48000);
+    let iterator = audio::reader::StreamingIterator::new(content_len, content_len);
     for (start, end) in iterator {
         let mut response = match client
             .get(&url)
@@ -369,6 +311,7 @@ fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>
             };
 
             debug!("[Audio Pull Thread]: Bytes Received: {}", bytes_received);
+            debug!("[Audio Pull Thread]: Bytes: {:?}", &audio_buffer[..5]);
 
             if (bytes_received != content_len) {
                 error!("packet loss detected from source");
@@ -388,6 +331,7 @@ fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>
 
             write_buf.clear();
             write_buf.extend_from_slice(&audio_buffer);
+            debug!("[Audio Pull Thread]: Slice: {:?}", &write_buf[..5]);
             debug!("[Audio Pull Thread]: Extended Buffer!");
 
             stream.download_ready = true;
@@ -410,6 +354,16 @@ fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>
                 debug!("[Audio Pull Thread]: Waiting For Decode Thread!");
                 stream = cvar.wait(stream).unwrap();
             }
+            stream.decode_ready = false;
+            stream.download_ready = false;
+            debug!(
+                "[Audio Pull Thread]: Decode Ready: {:?}",
+                stream.decode_ready
+            );
+            debug!(
+                "[Audio Pull Thread]: Download Ready: {:?}",
+                stream.download_ready
+            );
             debug!("[Audio Pull Thread]: Woke Up");
             std::thread::sleep(std::time::Duration::from_secs(100));
         }
@@ -423,7 +377,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let argument: String = match env::args().nth(1) {
         Some(arg) => arg.to_string(),
-        None => "https://www.youtube.com/watch?v=vJQMhj6WYZA".to_string(),
+        None => "https://www.youtube.com/watch?v=b-q2CxCRv8c".to_string(),
     };
 
     let output = Command::new("/home/neon/Downloads/clones/yt-dlp_linux")
@@ -463,7 +417,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let audio_decoding_handle = {
         let reader = Arc::clone(&reader);
         thread::spawn(|| {
-            audio_decoding(reader);
+            audio_decode(reader);
         })
     };
 

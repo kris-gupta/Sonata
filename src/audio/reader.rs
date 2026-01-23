@@ -1,4 +1,4 @@
-use crate::fatal;
+use crate::{debug, fatal};
 use std::{
     io::SeekFrom,
     sync::{
@@ -49,7 +49,7 @@ pub struct SimpleReader {
 impl SimpleReader {
     pub fn new() -> Self {
         return Self {
-            audio_buffer: Vec::new(),
+            audio_buffer: Vec::<u8>::new(),
             position: 0,
         };
     }
@@ -93,7 +93,7 @@ impl std::io::Seek for SimpleReader {
                 return Ok(self.position as u64);
             }
             SeekFrom::Current(offset) => {
-                let position = self.position as i64 + offset as i64;
+                let position = self.position as i64 + offset;
                 if (position < 0 || position > self.audio_buffer.len() as i64) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,

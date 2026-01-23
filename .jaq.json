@@ -1,5 +1,5 @@
 {
   "external": {
-    "rust": "cargo run"
+    "rust": "RUST_BACKTRACE=1 cargo run"
   }
 }
