@@ -43,13 +43,15 @@ impl Iterator for StreamingIterator {
 
 pub struct SimpleReader {
     pub audio_buffer: Vec<u8>,
+    pub tcl: u64,
     pub position: u64,
 }
 
 impl SimpleReader {
-    pub fn new() -> Self {
+    pub fn new(tcl: u64) -> Self {
         return Self {
             audio_buffer: Vec::<u8>::new(),
+            tcl: tcl,
             position: 0,
         };
     }
@@ -61,12 +63,22 @@ impl symphonia::core::io::MediaSource for SimpleReader {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        return Some(self.audio_buffer.len() as u64);
+        return Some(self.tcl as u64);
     }
 }
 
 impl std::io::Read for SimpleReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let buf_len = buf.len();
+
+        if self.position < self.tcl && self.position > self.audio_buffer.len() as u64 {
+            for byte in buf.iter_mut() {
+                *byte = 0;
+            }
+            self.position += buf_len as u64;
+            return Ok(buf_len);
+        }
+
         if self.position >= self.audio_buffer.len() as u64 {
             return Ok(0);
         }
@@ -95,7 +107,7 @@ impl std::io::Seek for SimpleReader {
             }
             SeekFrom::Current(offset) => {
                 let position = self.position as i64 + offset;
-                if (position < 0 || position > self.audio_buffer.len() as i64) {
+                if (position < 0 || position > self.tcl as i64) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "Seek out of bounds",
@@ -120,7 +132,7 @@ impl std::io::Seek for SimpleReader {
 }
 
 pub struct StreamingReader {
-    pub content_len: u32,
+    pub content_len: u64,
     pub decode_index: bool,
     pub download_ready: bool,
     pub decode_ready: bool,

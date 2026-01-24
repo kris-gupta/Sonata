@@ -150,12 +150,12 @@ fn audio_decode(
         std::mem::swap(source, &mut audio_data);
 
         stream.decode_ready = true;
+        let mut reader: SimpleReader = SimpleReader::new(stream.content_len);
 
         cvar.notify_all();
         drop(stream);
         debug!("[Audio Decode Thread]: Dropping Lock!");
 
-        let mut reader: SimpleReader = SimpleReader::new();
         reader.audio_buffer.extend_from_slice(&audio_data);
 
         let mss = MediaSourceStream::new(Box::new(reader), Default::default());
@@ -168,8 +168,9 @@ fn audio_decode(
         let mut hint = Hint::new();
         hint.with_extension("m4a");
         // Probe the media source.
-        let probe =
-            symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
+        let probe = symphonia::default::get_probe()
+            .format(&hint, mss, &format_opts, &metadata_opts)
+            .unwrap();
 
         // Get the instantiated format reader.
         let mut format = probe.format;
@@ -308,7 +309,7 @@ fn audio_decode(
         }
         debug!(
             "[Audio Decode Thread]: Samples: {:?}",
-            &all_samples[1500000..1500010]
+            &all_samples[10000..10050]
         );
     }
 }
@@ -325,7 +326,7 @@ fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>
 
     let mut string: Vec<String> = Vec::new();
 
-    let mut content_len: u64 = match (|| -> Result<u64, Box<dyn std::error::Error>> {
+    let mut total_content_len: u64 = match (|| -> Result<u64, Box<dyn std::error::Error>> {
         Ok(response
             .headers()
             .get("content-length")
@@ -340,11 +341,12 @@ fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>
         }
     };
 
-    debug!("[Audio Pull Thread]: Content Len: {}", content_len);
+    debug!("[Audio Pull Thread]: Content Len: {}", total_content_len);
 
     let mut audio_buffer: Vec<u8> = Vec::new();
 
-    let iterator = audio::reader::StreamingIterator::new(content_len, content_len);
+    let len: u64 = 1000000;
+    let iterator = audio::reader::StreamingIterator::new(len, len);
     for (start, end) in iterator {
         let mut response = match client
             .get(&url)
@@ -359,7 +361,7 @@ fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>
         };
         debug!("[Audio Pull Thread]: Response Received!");
         {
-            content_len = response
+            let content_len = response
                 .headers()
                 .get("content-length")
                 .unwrap()
@@ -407,6 +409,7 @@ fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>
             stream.download_ready = true;
 
             stream.decode_index = !stream.decode_index;
+            stream.content_len = total_content_len;
 
             cvar.notify_all();
             while !stream.decode_ready {
