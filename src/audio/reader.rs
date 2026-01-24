@@ -81,6 +81,7 @@ impl std::io::Read for SimpleReader {
 
 impl std::io::Seek for SimpleReader {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        debug!("[Audio Decode Thread]: Seek Position: {:?}", pos);
         match pos {
             SeekFrom::Start(offset) => {
                 if (offset > self.audio_buffer.len() as u64) {
@@ -140,4 +141,28 @@ impl StreamingReader {
     }
 }
 
-pub struct DecodingReader {}
+pub struct DecodingReader {
+    pub content_len: u32,
+    pub playback_index: bool,
+    pub decode_ready: bool,
+    pub playback_ready: bool,
+    pub samples_buffer_a: Vec<f32>,
+    pub samples_buffer_b: Vec<f32>,
+    pub channels: usize,
+    pub sample_rate: u32,
+}
+
+impl DecodingReader {
+    pub fn new() -> Self {
+        return Self {
+            content_len: 0,
+            playback_index: false,
+            decode_ready: false,
+            playback_ready: false,
+            samples_buffer_a: Vec::<f32>::new(),
+            samples_buffer_b: Vec::<f32>::new(),
+            channels: 0,
+            sample_rate: 0,
+        };
+    }
+}

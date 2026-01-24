@@ -1,19 +1,12 @@
 #![allow(warnings)]
 mod audio;
-use crate::audio::reader;
+use crate::audio::reader::DecodingReader;
 use crate::audio::reader::SimpleReader;
 use crate::audio::reader::StreamingIterator;
 use crate::audio::reader::StreamingReader;
 
-use color_eyre::owo_colors::colors::css::OrangeRed;
-use core::error;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use ratatui::crossterm::event::read;
 use reqwest::blocking::Client;
-use std::io::SeekFrom;
-use std::process::exit;
-use std::sync::atomic::Ordering;
-use std::sync::RwLock;
 
 use std::env::{self, current_dir};
 use std::fs;
@@ -31,74 +24,105 @@ use symphonia::core::{
     probe::Hint,
 };
 
-fn audio_play(samples: Vec<f32>) {
-    info!(
-        "[Audio Playback Thread]: Total Samples Decoded: {}",
-        samples.len()
-    );
-
+fn audio_playback(decoder: Arc<(Mutex<DecodingReader>, Condvar)>) {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
         .ok_or("\x1b[91mNo Output Device Found")
         .unwrap();
 
-    info!(
-        "[Audio PlayBack Thread]: Output Device: {}",
-        device.name().unwrap()
-    );
+    loop {
+        let (lock, cvar) = &*decoder;
+        debug!("[Audio Playback Thread]: Locking Mutex");
 
-    let sample_rate: u32 = 44100;
+        let mut decode = lock.lock().unwrap();
 
-    let channels: usize = 2;
+        debug!("[Audio Playback Thread]: Lock Aquired! Mutex Locked");
 
-    let cpal_config = cpal::StreamConfig {
-        channels: channels as u16,
-        sample_rate: cpal::SampleRate(sample_rate),
-        buffer_size: cpal::BufferSize::Default,
-    };
+        while !decode.decode_ready {
+            debug!("[Audio Playback Thread]: Waiting For Decoding Thread");
+            decode = cvar.wait(decode).unwrap();
+        }
 
-    let samples = Arc::new(Mutex::new(samples));
-    let mut position = Arc::new(Mutex::new(0_usize));
-    let total_samples = samples.lock().unwrap().len();
+        debug!("[Audio Playback Thread]: Waking Up");
 
-    let position_clone = position.clone();
+        let sample_rate: u32 = decode.sample_rate as u32;
+        let channels: usize = decode.channels;
 
-    let stream = device
-        .build_output_stream(
-            &cpal_config,
-            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                let mut samples = samples.lock().unwrap();
-                let mut pos = position_clone.lock().unwrap();
+        debug!("[Audio Playback Thread]: Sample Rate: {}", sample_rate);
+        debug!("[Audio Playback Thread]: Channels: {}", channels);
 
-                for sample in data.iter_mut() {
-                    *sample = if *pos < samples.len() {
-                        let s = samples[*pos];
-                        *pos += 1;
-                        s
-                    } else {
-                        0.0
+        let source = if decode.playback_index {
+            &mut decode.samples_buffer_b
+        } else {
+            &mut decode.samples_buffer_a
+        };
+
+        let mut samples_buf: Vec<f32> = Vec::new();
+
+        debug!("[Audio Playback Thread]: Swapping Buffers");
+        std::mem::swap(source, &mut samples_buf);
+        info!(
+            "[Audio Playback Thread]: Total Samples Decoded: {}",
+            samples_buf.len()
+        );
+
+        decode.playback_ready = true;
+
+        debug!(
+            "[Audio Playback Thread]: Setting PlayBack Ready: {}",
+            decode.playback_ready
+        );
+
+        drop(decode);
+        cvar.notify_all();
+
+        let cpal_config = cpal::StreamConfig {
+            channels: channels as u16,
+            sample_rate: cpal::SampleRate(sample_rate),
+            buffer_size: cpal::BufferSize::Default,
+        };
+
+        let samples = Arc::new(Mutex::new(samples_buf));
+        let mut position = Arc::new(Mutex::new(0_usize));
+        let total_samples = samples.lock().unwrap().len();
+        let position_clone = position.clone();
+
+        let stream = device
+            .build_output_stream(
+                &cpal_config,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    let mut samples = samples.lock().unwrap();
+                    let mut pos = position_clone.lock().unwrap();
+
+                    for sample in data.iter_mut() {
+                        *sample = if *pos < samples.len() {
+                            let s = samples[*pos];
+                            *pos += 1;
+                            s
+                        } else {
+                            0.0
+                        }
                     }
-                }
-            },
-            |err| eprintln!("Stream Error: {}", err),
-            None,
-        )
-        .unwrap();
+                },
+                |err| eprintln!("Stream Error: {}", err),
+                None,
+            )
+            .unwrap();
 
-    info!("[Audio PlayBack Thread]: Starting Playback");
-    stream.play().unwrap();
+        info!("[Audio PlayBack Thread]: Starting Playback");
+        stream.play().unwrap();
 
-    while *position.lock().unwrap() < total_samples {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        while *position.lock().unwrap() < total_samples {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
-
-    std::thread::sleep(std::time::Duration::from_millis(500));
     info!("[Audio PlayBack Thread]: PlayBack Complete!");
 }
 
 fn audio_decode(
     streamer: Arc<(Mutex<StreamingReader>, Condvar)>,
+    decoding: Arc<(Mutex<DecodingReader>, Condvar)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Use the default options for metadata and format readers.
 
@@ -233,13 +257,59 @@ fn audio_decode(
                     panic!("{}", err);
                 }
             }
-            info!("[Audio Decode Thread]: {} Samples Decoded", sample_count);
+            if (sample_count % 10000 == 0) {
+                info!("[Audio Decode Thread]: {} Samples Decoded", sample_count);
+
+                debug!("[Audio Decode Thread]: Locking Mutex");
+                let (lock, cvar) = &*decoding;
+
+                let mut decode = lock.lock().unwrap();
+
+                debug!("[Audio Decode Thread]: Lock Aquired! Mutex Locked");
+
+                let source = if decode.playback_index {
+                    &mut decode.samples_buffer_a
+                } else {
+                    &mut decode.samples_buffer_b
+                };
+                std::mem::swap(source, &mut all_samples);
+
+                debug!("[Audio Decode Thread]: Swapping Sample Buffers");
+
+                decode.decode_ready = true;
+                decode.sample_rate = 44100;
+                decode.channels = 2;
+                debug!(
+                    "[Audio Decode Thread]: Decode Ready: {}",
+                    decode.decode_ready
+                );
+                decode.playback_index = !decode.playback_index;
+                debug!(
+                    "[Audio Decode Thread]: Inverting PlayBack Index: {}",
+                    decode.playback_index
+                );
+
+                cvar.notify_all();
+
+                debug!("[Audio Decode Thread]: Condvar Notified All");
+                while !decode.playback_ready {
+                    debug!("[Audio Decode Thread]: Waiting For PlayBack Thread");
+                    decode = cvar.wait(decode).unwrap();
+                }
+                debug!("[Audio Decode Thread]: Waking Up!");
+
+                decode.decode_ready = false;
+                decode.playback_ready = false;
+                debug!(
+                    "[Audio Decode Thread]: Reset Decode & PlayBack Ready: {} : {}",
+                    decode.decode_ready, decode.playback_ready
+                );
+            }
         }
         debug!(
             "[Audio Decode Thread]: Samples: {:?}",
-            &all_samples[1500000..1500500]
+            &all_samples[1500000..1500010]
         );
-        audio_play(all_samples);
     }
 }
 
@@ -335,20 +405,9 @@ fn audio_fetch(url: String, mut streamer: Arc<(Mutex<StreamingReader>, Condvar)>
             debug!("[Audio Pull Thread]: Extended Buffer!");
 
             stream.download_ready = true;
-            debug!(
-                "[Audio Pull Thread]: Download Flag: {}",
-                stream.download_ready
-            );
 
-            debug!(
-                "[Audio Pull Thread]: Decode Index Before: {}",
-                stream.decode_index
-            );
             stream.decode_index = !stream.decode_index;
-            debug!(
-                "[Audio Pull Thread]: Decode Index After: {}",
-                stream.decode_index
-            );
+
             cvar.notify_all();
             while !stream.decode_ready {
                 debug!("[Audio Pull Thread]: Waiting For Decode Thread!");
@@ -395,18 +454,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let url = String::from_utf8(output.stdout)?;
+    info!("[Audio Main Thread]: Url: {}", &url[..50]);
 
     if url.len() == 0 {
         return Err("\x1b[91mFailed to get audio URL from yt-dlp\x1b[0m".into());
     }
 
-    let reader: Arc<(Mutex<StreamingReader>, Condvar)> =
+    let streamingReader: Arc<(Mutex<StreamingReader>, Condvar)> =
         Arc::new((Mutex::new(StreamingReader::new()), Condvar::new()));
 
+    let decodingReader: Arc<(Mutex<DecodingReader>, Condvar)> =
+        Arc::new((Mutex::new(DecodingReader::new()), Condvar::new()));
+
     let audio_fetch_handle = {
-        let reader = Arc::clone(&reader);
+        let streamingReader_clone = Arc::clone(&streamingReader);
         thread::spawn(move || {
-            audio_fetch(url, reader);
+            audio_fetch(url, streamingReader_clone);
         })
     };
 
@@ -415,9 +478,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // });
 
     let audio_decoding_handle = {
-        let reader = Arc::clone(&reader);
+        let streamingReader_clone = Arc::clone(&streamingReader);
+        let decodingReader_clone = Arc::clone(&decodingReader);
         thread::spawn(|| {
-            audio_decode(reader);
+            audio_decode(streamingReader_clone, decodingReader_clone);
+        })
+    };
+
+    let audio_playback_handle = {
+        let decodingReader_clone = Arc::clone(&decodingReader);
+        thread::spawn(|| {
+            audio_playback(decodingReader_clone);
         })
     };
 
